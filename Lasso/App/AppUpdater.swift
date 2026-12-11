@@ -33,13 +33,22 @@ final class AppUpdater: NSObject {
         set { controller?.updater.automaticallyDownloadsUpdates = newValue }
     }
 
-    /// Whether "Check for Updates…" can run right now (not already checking, not local-only).
-    var canCheck: Bool { (controller?.updater.canCheckForUpdates ?? false) && !PrivacyMode.localOnly }
+    /// Whether "Check for Updates…" can run right now (not already checking, not local-only, not a
+    /// custom build).
+    var canCheck: Bool {
+        (controller?.updater.canCheckForUpdates ?? false) && !PrivacyMode.localOnly && !Self.isCustomBuild
+    }
+
+    /// A build of the fork with Google Translate (`LassoCustomBuild` in Info.plist): never updated
+    /// from the official feed, which would replace it.
+    nonisolated static var isCustomBuild: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "LassoCustomBuild") as? Bool ?? false
+    }
 
     /// Called once at launch.
     func start() {
         // Not inside the unit-test host: no feed requests, no installs during a test run.
-        guard controller == nil,
+        guard controller == nil, !Self.isCustomBuild,
               ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self,
                                                   userDriverDelegate: nil)
@@ -104,6 +113,13 @@ extension AppUpdater: SPUUpdaterDelegate {
 
     /// The one gate for every update check: local-only means nothing leaves the Mac.
     nonisolated func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+        // This build adds Google Translate. An official update would install over it and take that
+        // away, so it never checks: update it by building the fork again.
+        if AppUpdater.isCustomBuild {
+            throw NSError(domain: "Lasso.Updates", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Updates are off in this custom build (with Google Translate): an official update would replace it.",
+            ])
+        }
         if PrivacyMode.localOnly {
             throw NSError(domain: "Lasso.Updates", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Update checks are off in local-only mode.",

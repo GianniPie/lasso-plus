@@ -40,6 +40,8 @@ struct TranslationPrewarmer: View {
 
     private func prepare() async {
         guard !lines.isEmpty else { return }
+        // Apple isn't used at all when another engine translates and its quick preview is off.
+        guard TranslationEngine.current == .apple || AppleQuickPreview.isOn else { return }
 
         let systemTarget = Locale.Language(
             identifier: Locale.current.language.languageCode?.identifier ?? "en")

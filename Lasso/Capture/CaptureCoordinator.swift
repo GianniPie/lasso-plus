@@ -38,6 +38,12 @@ final class CaptureCoordinator {
     var pretranslated: [UUID: String] = [:]
     var pretranslatedTarget: Locale.Language?
     var pretranslatedDuration: TimeInterval?
+    /// What the translation overlay has painted for this selection, by block id, and for which target.
+    /// Kept here rather than in the overlay's own state so an overlay SwiftUI rebuilds starts from it
+    /// and never flashes back to the original text. Reset on each new selection. Not observed: the
+    /// overlay only reads it when it starts.
+    @ObservationIgnored var overlayShown: [UUID: String] = [:]
+    @ObservationIgnored var overlayShownTarget: Locale.Language?
     /// When true, the overlay shows inline translated text over the selection instead of the
     /// normal action bar (Google "translate in place" style).
     private(set) var translating = false
@@ -294,6 +300,8 @@ final class CaptureCoordinator {
         pretranslated = [:]
         pretranslatedTarget = nil
         pretranslatedDuration = nil
+        overlayShown = [:]
+        overlayShownTarget = nil
         isActive = false
     }
 
@@ -310,6 +318,8 @@ final class CaptureCoordinator {
         pretranslated = [:]
         pretranslatedTarget = nil
         pretranslatedDuration = nil
+        overlayShown = [:]
+        overlayShownTarget = nil
 
         let pixelRect = CGRect(x: rect.minX * shot.scale, y: rect.minY * shot.scale,
                                width: rect.width * shot.scale, height: rect.height * shot.scale)

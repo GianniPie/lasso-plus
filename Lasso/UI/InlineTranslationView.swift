@@ -4,10 +4,17 @@ import Translation
 /// Google-style "translate in place": draws an opaque plate over each block of text in the selection
 /// with its translation inside, plus a source → target language bar (Spec §9, docs/TRANSLATE_LLM.md).
 ///
-/// Two passes. Pass 1 is Apple's Translation framework, on-device and near-instant; it runs one
-/// session per source language, because each block carries its own detected language (a selection
-/// with English and Japanese translates both). Pass 2 sends the whole selection to the user's text
-/// model and swaps each block in as its line arrives; any block it misses keeps pass 1's text.
+/// Up to three engines, each painting over the one before as its results arrive (best first: AI,
+/// Google, Apple), and a block never goes back to its original text once it shows a translation:
+///
+/// - Apple's Translation framework, on-device and near-instant. It runs one session per source
+///   language, because each block carries its own detected language (a selection with English and
+///   Japanese translates both). It is the engine when `TranslationEngine` is `.apple`, and an optional
+///   quick preview otherwise (`AppleQuickPreview`, downloaded languages only).
+/// - Google Cloud Translation, when it is the chosen engine (`GoogleTranslate`).
+/// - The user's text model: the whole selection, swapped in block by block as its lines arrive. It is
+///   the engine when `TranslationEngine` is `.model`, and the optional "Better translation" pass
+///   otherwise; any block it misses keeps the text it had.
 ///
 /// Closing is routed through `CaptureCoordinator.shared` (not a stored closure) so this view stays
 /// `Sendable` — required because the `.translationTask` work runs in a `@Sendable` closure.
@@ -27,6 +34,24 @@ struct InlineTranslationView: View {
         case failed(reason: String)
     }
 
+    /// Where the Google pass stands.
+    private enum GooglePass: Equatable {
+        case idle
+        case running
+        case done
+        case failed(reason: String)
+    }
+
+    /// What Apple's on-device translation is for in this overlay.
+    private enum AppleRole {
+        /// The chosen engine: every block Apple can translate, downloads offered by macOS.
+        case primary
+        /// A quick first paint before the chosen engine answers: downloaded languages only.
+        case preview
+        /// Not used at all.
+        case none
+    }
+
     private struct PlateStyle {
         var fill: Color
         var text: Color
@@ -38,6 +63,18 @@ struct InlineTranslationView: View {
     @State private var detected: [Locale.Language]?
     @State private var pass1: [UUID: String] = [:]
     @State private var llm: [UUID: String] = [:]
+    @State private var google: [UUID: String] = [:]
+    /// The last translation each block showed: the floor it never drops below, so a block can't flash
+    /// back to its original text between one engine's result and the next one's. Seeded from (and
+    /// mirrored to) `CaptureCoordinator.overlayShown`, which outlives this view if SwiftUI rebuilds it.
+    @State private var shown: [UUID: String] = [:]
+    @State private var googlePass: GooglePass = .idle
+    @State private var googleTask: Task<Void, Never>?
+    @State private var googleCache: [String: [UUID: String]] = [:]
+    @State private var googleDuration: TimeInterval?
+    /// The engine settings, read once per overlay so a change in Settings can't mix engines mid-way.
+    @State private var engine = TranslationEngine.current
+    @State private var applePreview = AppleQuickPreview.isOn
     /// Source languages still waiting for a pass-1 session, and the one running now.
     @State private var pass1Queue: [Locale.Language] = []
     @State private var pass1Source: Locale.Language?
@@ -94,7 +131,10 @@ struct InlineTranslationView: View {
         }
         .frame(width: geo.size.width, height: geo.size.height)
         .task { await start() }
-        .onDisappear { modelTask?.cancel() }
+        .onDisappear {
+            modelTask?.cancel()
+            googleTask?.cancel()
+        }
         .onChange(of: target) { _, _ in restart() }
         .onChange(of: sourceOverride) { _, _ in restart() }
         // The pre-translation's last group can land after this view took over: show it at once.
@@ -106,7 +146,10 @@ struct InlineTranslationView: View {
                 try await BlockTranslationPass.run(work.blocks, session: session) { ids, text in
                     await MainActor.run {
                         guard generation == work.generation else { return }
-                        for id in ids { pass1[id] = text }
+                        for id in ids {
+                            pass1[id] = text
+                            record(id, text)
+                        }
                     }
                 }
             } catch {
@@ -167,13 +210,10 @@ struct InlineTranslationView: View {
                 content = .untranslated
             } else if let text = displayText(block) {
                 content = .text(text)
-            } else if isModelOnly(block) {
-                // Only the model can translate it: a skeleton while it works, else the original.
-                content = modelPass == .running ? .pending : .untranslated
             } else {
-                // Pass 1 finished without this block (its session failed): show the original rather
-                // than a skeleton that never resolves.
-                content = pass1Done ? .untranslated : .pending
+                // A skeleton while an engine may still fill it; once none will (each one failed or
+                // skipped it), the original rather than a skeleton that never resolves.
+                content = stillComing(block) ? .pending : .untranslated
             }
             return PlateLayout.Input(id: block.id, frame: viewRect(for: block.frame),
                                      lineCount: block.lineIDs.count, content: content)
@@ -376,54 +416,54 @@ struct InlineTranslationView: View {
         .shadow(color: .black.opacity(0.35), radius: 14, y: 5)
     }
 
-    /// Which engine answered: pass 1's progress, then "On-device", then "Improved · <model>".
+    /// Which engine answered: the chosen engine's progress, then its name ("On-device", "Google"),
+    /// then "Improved · <model>" (or "Translated" when the model is the engine).
     @ViewBuilder
     private var engineStatus: some View {
         let translatable = blocks.filter(needsTranslation)
-        let onDevice = translatable.filter { !isModelOnly($0) }
         if detected != nil, translatable.isEmpty {
             Text("Already in \(displayName(target))")
                 .font(.caption).foregroundStyle(.primary)
-        } else if !pass1Done {
+        } else if let progress = primaryProgress(translatable) {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
-                Text("\(onDevice.filter { pass1[$0.id] != nil }.count)/\(onDevice.count)")
+                Text(progress)
                     .font(.caption).monospacedDigit().foregroundStyle(.primary)
             }
         } else {
             switch modelPass {
             case .running:
                 let done = translatable.filter { llm[$0.id] != nil }.count
+                let verb = engine == .model ? "Translating" : "Improving"
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text(done == 0 ? "Improving…" : "Improving \(done)/\(translatable.count)")
+                    Text(done == 0 ? "\(verb)…" : "\(verb) \(done)/\(translatable.count)")
                         .font(.caption).monospacedDigit().foregroundStyle(.primary)
                 }
-                .help("Retranslating with \(IntelligenceCoordinator.shared.textEngineLabel)")
+                .help("\(engine == .model ? "Translating" : "Retranslating") with \(IntelligenceCoordinator.shared.textEngineLabel)")
             case .improved(let model):
                 // The model name can be long ("OpenRouter · nvidia/…:free"), so it lives in the tooltip.
-                Label("Improved", systemImage: "checkmark.circle")
+                Label(engine == .model ? "Translated" : "Improved", systemImage: "checkmark.circle")
                     .font(.caption).foregroundStyle(.primary)
-                    .help("Improved by \(model). Blocks it missed keep the on-device translation.")
+                    .help(engine == .model
+                          ? "Translated by \(model)."
+                          : "Improved by \(model). Blocks it missed keep the \(engine.shortLabel) translation.")
             case .idle, .failed:
                 HStack(spacing: 4) {
-                    if !onDevice.isEmpty {
-                        Label("On-device · \(onDevice.count) \(onDevice.count == 1 ? "block" : "blocks")",
-                              systemImage: "cpu")
-                            .font(.caption).monospacedDigit().foregroundStyle(.primary)
-                            .help(pass1Duration.map { String(format: "Apple Translation, %.2fs", $0) } ?? "Apple Translation")
-                    }
+                    primaryChip(translatable)
                     if !modelOnlyIDs.isEmpty, !modelAvailable {
-                        // Apple can't translate these and the model pass can't run: say so, and offer
-                        // the way out right here.
+                        // Only the model can translate these and it can't run: say so, and offer the
+                        // way out right here.
                         modelNeededMenu
                     } else if case .failed(let reason) = modelPass, modelAvailable {
                         Button { startModelPass() } label: {
                             Image(systemName: "arrow.clockwise").foregroundStyle(.orange)
                         }
                         .buttonStyle(IconButtonStyle())
-                        .help("AI pass failed: \(reason)\nShowing the on-device translation. Click to try again.")
-                    } else if LLMTranslation.Mode.current == .ask, modelAvailable {
+                        .help(engine == .model
+                              ? "Translation failed: \(reason)\nClick to try again."
+                              : "AI pass failed: \(reason)\nShowing the \(engine.shortLabel) translation. Click to try again.")
+                    } else if aiMode == .ask, engine != .model, modelAvailable {
                         Button { startModelPass() } label: {
                             Image(systemName: "arrow.triangle.2.circlepath")
                         }
@@ -435,11 +475,61 @@ struct InlineTranslationView: View {
         }
     }
 
+    /// The chosen engine's progress while it works ("3/7"), nil once it's done. The model engine
+    /// shows its progress through `modelPass` instead.
+    private func primaryProgress(_ translatable: [TextBlock]) -> String? {
+        switch engine {
+        case .apple:
+            guard !pass1Done else { return nil }
+            let eligible = translatable.filter(appleEligible)
+            return "\(eligible.filter { pass1[$0.id] != nil }.count)/\(eligible.count)"
+        case .google:
+            guard googlePass == .running else { return nil }
+            return "Google \(translatable.filter { google[$0.id] != nil }.count)/\(translatable.count)"
+        case .model:
+            return nil
+        }
+    }
+
+    /// The finished engine's name, or what stopped it.
+    @ViewBuilder
+    private func primaryChip(_ translatable: [TextBlock]) -> some View {
+        switch engine {
+        case .apple:
+            let onDevice = translatable.filter(appleEligible)
+            if !onDevice.isEmpty {
+                Label("On-device · \(onDevice.count) \(onDevice.count == 1 ? "block" : "blocks")",
+                      systemImage: "cpu")
+                    .font(.caption).monospacedDigit().foregroundStyle(.primary)
+                    .help(pass1Duration.map { String(format: "Apple Translation, %.2fs", $0) } ?? "Apple Translation")
+            }
+        case .google:
+            if case .failed(let reason) = googlePass {
+                Button { startGooglePass() } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text("Google").fontWeight(.medium)
+                    }
+                    .font(.caption)
+                }
+                .buttonStyle(IconButtonStyle())
+                .help("\(reason)\nClick to try again.")
+            } else {
+                let count = translatable.filter { google[$0.id] != nil }.count
+                Label("Google · \(count) \(count == 1 ? "block" : "blocks")", systemImage: "globe")
+                    .font(.caption).monospacedDigit().foregroundStyle(.primary)
+                    .help(googleDuration.map { String(format: "Google Translate, %.2fs", $0) } ?? "Google Translate")
+            }
+        case .model:
+            EmptyView()
+        }
+    }
+
     /// "Filipino needs a model ▾": why the text is untouched, the configured cloud models to switch
     /// to (the same choice the chat header offers), and Settings.
     private var modelNeededMenu: some View {
         let intelligence = IntelligenceCoordinator.shared
-        let canSwitch = LLMTranslation.Mode.current != .off && !PrivacyMode.localOnly
+        let canSwitch = aiMode != .off && !PrivacyMode.localOnly
         return Menu {
             Text(switchFailure ?? modelUnavailableReason ?? "")
             if canSwitch {
@@ -470,7 +560,7 @@ struct InlineTranslationView: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text(switchFailure ?? (LLMTranslation.Mode.current == .off ? "\(appleMissing) needs AI" : "\(appleMissing) needs a model"))
+                Text(switchFailure ?? (aiMode == .off ? "\(appleMissing) needs AI" : "\(appleMissing) needs a model"))
                     .fontWeight(.medium)
                 Image(systemName: "chevron.up.chevron.down").font(.caption2)
             }
@@ -478,7 +568,9 @@ struct InlineTranslationView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(switchFailure ?? "Apple Translation doesn't cover \(appleMissing). \(modelUnavailableReason ?? "")")
+        .help(switchFailure ?? (engine == .model
+              ? (modelUnavailableReason ?? "")
+              : "Apple Translation doesn't cover \(appleMissing). \(modelUnavailableReason ?? "")"))
     }
 
     private var swapSource: Locale.Language? {
@@ -512,8 +604,46 @@ struct InlineTranslationView: View {
         TranslationPlan.needsTranslation(block, target: target, override: sourceOverride)
     }
 
+    /// The best translation a block has: the AI pass's, Google's, Apple's, and last the one it
+    /// already showed (`shown`), so it never drops back to nothing.
     private func displayText(_ block: TextBlock) -> String? {
-        LLMTranslation.display(pass1: pass1[block.id], llm: llm[block.id])
+        TranslationDisplay.text(original: block.text,
+                                layers: [llm[block.id], google[block.id], pass1[block.id], shown[block.id]])
+    }
+
+    /// Remember what a block showed, here and on the coordinator. A result that only repeats the
+    /// original text never overwrites a real translation.
+    private func record(_ id: UUID, _ text: String) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if shown[id] != nil, let block = blocks.first(where: { $0.id == id }),
+           TranslationDisplay.normalized(text) == TranslationDisplay.normalized(block.text) { return }
+        shown[id] = text
+        let shared = CaptureCoordinator.shared
+        if shared.overlayShownTarget != target {
+            shared.overlayShown = [:]
+            shared.overlayShownTarget = target
+        }
+        shared.overlayShown[id] = text
+    }
+
+    /// Whether an engine still working may fill this block.
+    private func stillComing(_ block: TextBlock) -> Bool {
+        if modelPass == .running { return true }
+        if engine == .google, googlePass == .running { return true }
+        if appleRole != .none, appleEligible(block), !pass1Done { return true }
+        return false
+    }
+
+    private var appleRole: AppleRole {
+        switch engine {
+        case .apple: .primary
+        case .google, .model: applePreview ? .preview : .none
+        }
+    }
+
+    /// The AI pass's mode: always on when the model is the engine, else the "Better translation" setting.
+    private var aiMode: LLMTranslation.Mode {
+        engine == .model ? .always : LLMTranslation.Mode.current
     }
 
     private func start() async {
@@ -521,35 +651,55 @@ struct InlineTranslationView: View {
         blocks = TextBlocks.group(lines)
         detected = TranslationPlan.detectedLanguages(blocks, name: displayName)
         samplePlateColors()
-        // Reuse the background pre-translation (pass 1 only) for whatever blocks it covered.
+        // A rebuilt overlay starts from what the last one showed for this target.
         let shared = CaptureCoordinator.shared
+        if shared.overlayShownTarget == target {
+            let ids = Set(blocks.map(\.id))
+            shown = shared.overlayShown.filter { ids.contains($0.key) }
+        }
+        // Reuse the background pre-translation (Apple only) for whatever blocks it covered.
         adoptPretranslated(shared.pretranslated)
         restart(keepingPass1: true)
     }
 
     /// Background pre-translations for blocks pass 1 hasn't filled, when they're for what's on screen.
     private func adoptPretranslated(_ cached: [UUID: String]) {
-        guard sourceOverride == nil, CaptureCoordinator.shared.pretranslatedTarget == target else { return }
-        for (id, text) in cached where pass1[id] == nil { pass1[id] = text }
+        guard appleRole != .none, sourceOverride == nil,
+              CaptureCoordinator.shared.pretranslatedTarget == target else { return }
+        for (id, text) in cached where pass1[id] == nil {
+            pass1[id] = text
+            record(id, text)
+        }
     }
 
-    /// (Re)run pass 1 for every source language, then the model pass per the setting.
+    /// (Re)run every engine for the current target and source: Apple per its role, Google when it's
+    /// the engine, and the model pass per the setting.
     private func restart(keepingPass1: Bool = false) {
         generation += 1
         modelTask?.cancel()
         modelTask = nil
+        googleTask?.cancel()
+        googleTask = nil
         if !keepingPass1 {
+            // A new target or source: what the blocks showed belongs to the old one.
             pass1 = [:]
+            shown = [:]
             adoptPretranslated(CaptureCoordinator.shared.pretranslated)   // e.g. switched back to it
         }
         pass1Done = false
         pass1Duration = nil
         pass1Started = Date()
+        startApplePass()
 
-        let groups = TranslationPlan.groups(blocks, target: target, override: sourceOverride,
-                                            supported: appleSupports)
-        pass1Queue = groups.filter { $0.blocks.contains { pass1[$0.id] == nil } }.map(\.source)
-        advancePass1()
+        if let cached = googleCache[modelCacheKey] {
+            google = cached
+            googlePass = .done
+        } else {
+            google = [:]
+            googlePass = .idle
+            googleDuration = nil
+            if engine == .google { startGooglePass() }
+        }
 
         if let cached = modelCache[modelCacheKey] {
             llm = cached.texts
@@ -557,10 +707,44 @@ struct InlineTranslationView: View {
         } else {
             llm = [:]
             modelPass = .idle
-            // Blocks only the model can translate (Filipino, say) start it without being asked:
-            // choosing that language was the ask.
-            if modelAvailable, LLMTranslation.Mode.current == .always || !modelOnlyIDs.isEmpty {
+            // Blocks only the model can translate (Filipino with Apple, everything with the model as
+            // the engine) start it without being asked: choosing that language or engine was the ask.
+            if modelAvailable, aiMode == .always || !modelOnlyIDs.isEmpty {
                 startModelPass()
+            }
+        }
+    }
+
+    /// Queue Apple's sessions, one per source language, for the blocks still without its translation.
+    /// As a preview it only takes pairs already downloaded, checked first, so macOS never offers a
+    /// download for a translation the user chose another engine for.
+    private func startApplePass() {
+        let sources = TranslationPlan.groups(blocks, target: target, override: sourceOverride,
+                                             supported: appleSupports)
+            .filter { $0.blocks.contains { pass1[$0.id] == nil } }
+            .map(\.source)
+        switch appleRole {
+        case .none:
+            pass1Queue = []
+            advancePass1()
+        case .primary:
+            pass1Queue = sources
+            advancePass1()
+        case .preview:
+            pass1Queue = []
+            pass1Source = nil
+            let gen = generation
+            let goal = target
+            Task {
+                var installed: [Locale.Language] = []
+                for source in sources {
+                    if await LanguageAvailability().status(from: source, to: goal) == .installed {
+                        installed.append(source)
+                    }
+                }
+                guard gen == generation else { return }
+                pass1Queue = installed
+                advancePass1()
             }
         }
     }
@@ -582,7 +766,7 @@ struct InlineTranslationView: View {
     private func pass1Work() -> (blocks: [TextBlock], generation: Int)? {
         guard let source = pass1Source else { return nil }
         let work = blocks.filter {
-            needsTranslation($0) && !isModelOnly($0) && pass1[$0.id] == nil
+            appleEligible($0) && pass1[$0.id] == nil
                 && TranslationPlan.source(of: $0, override: sourceOverride)?.minimalIdentifier == source.minimalIdentifier
         }
         return (work, generation)
@@ -594,14 +778,26 @@ struct InlineTranslationView: View {
         appleLanguages?.contains(TranslationPlan.base(language)) ?? true
     }
 
-    private func isModelOnly(_ block: TextBlock) -> Bool {
+    /// A block Apple's Translation framework can translate (whether or not Apple is used).
+    private func appleEligible(_ block: TextBlock) -> Bool {
         needsTranslation(block)
-            && !TranslationPlan.appleCanTranslate(block, target: target, override: sourceOverride,
-                                                  supported: appleSupports)
+            && TranslationPlan.appleCanTranslate(block, target: target, override: sourceOverride,
+                                                 supported: appleSupports)
+    }
+
+    /// A block only the model pass will translate: one Apple can't (with Apple as the engine), or
+    /// every block (with the model as the engine). Google covers the rest of the world's languages.
+    private func isModelOnly(_ block: TextBlock) -> Bool {
+        guard needsTranslation(block) else { return false }
+        switch engine {
+        case .apple: return !appleEligible(block)
+        case .google: return false
+        case .model: return true
+        }
     }
 
     private var modelOnlyIDs: [UUID] {
-        TranslationPlan.modelOnly(blocks, target: target, override: sourceOverride, supported: appleSupports)
+        blocks.filter(isModelOnly).map(\.id)
     }
 
     /// The languages in play that Apple can't translate ("Filipino"), for the bar.
@@ -635,7 +831,7 @@ struct InlineTranslationView: View {
     /// Why the model pass can't run for this selection, or nil when it can.
     private var modelUnavailableReason: String? {
         let intelligence = IntelligenceCoordinator.shared
-        if LLMTranslation.Mode.current == .off {
+        if aiMode == .off {
             return "Turn on Better translation in Settings ▸ General ▸ Translation to translate it with your language model."
         }
         if !intelligence.textModelConfigured {
@@ -687,7 +883,10 @@ struct InlineTranslationView: View {
                                                        languages: languages) { id, text in
                     await MainActor.run {
                         guard generation == gen else { return }
-                        withAnimation(.easeInOut(duration: 0.25)) { llm[id] = text }
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            llm[id] = text
+                            record(id, text)
+                        }
                     }
                 }
             } catch {
@@ -705,6 +904,66 @@ struct InlineTranslationView: View {
                 let model = IntelligenceCoordinator.shared.lastProviderName
                 modelCache[key] = (model, llm)
                 modelPass = .improved(model: model)
+            }
+        }
+    }
+
+    // MARK: - Google
+
+    /// Every block that needs translating, sent to Google Cloud Translation. Google detects each text's
+    /// language itself unless the user picked a source. A failure leaves whatever arrived (and Apple's
+    /// preview, if any) on screen, and the bar says why.
+    private func startGooglePass() {
+        guard googleTask == nil else { return }
+        let todo = blocks.filter(needsTranslation)
+        guard !todo.isEmpty else {
+            googlePass = .done
+            return
+        }
+        if PrivacyMode.localOnly {
+            googlePass = .failed(reason: GoogleTranslate.Failure.localOnly.localizedDescription)
+            return
+        }
+        let apiKey = GoogleTranslate.apiKey
+        guard !apiKey.isEmpty else {
+            googlePass = .failed(reason: GoogleTranslate.Failure.noKey.localizedDescription)
+            return
+        }
+        let gen = generation
+        let key = modelCacheKey
+        let targetCode = GoogleTranslate.code(for: target)
+        let sourceCode = sourceOverride.map(GoogleTranslate.code(for:))
+        let started = Date()
+        googlePass = .running
+        googleTask = Task {
+            var failure: String?
+            do {
+                try await GoogleTranslator.live.translate(todo, target: targetCode, source: sourceCode,
+                                                          apiKey: apiKey) { ids, text in
+                    await MainActor.run {
+                        guard generation == gen else { return }
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            for id in ids {
+                                google[id] = text
+                                record(id, text)
+                            }
+                        }
+                    }
+                }
+            } catch {
+                if !(error is CancellationError) {
+                    failure = error.localizedDescription
+                    Log.app.error("Google Translate failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            guard generation == gen, !Task.isCancelled else { return }
+            googleTask = nil
+            googleDuration = Date().timeIntervalSince(started)
+            if let failure {
+                googlePass = .failed(reason: failure)
+            } else {
+                googleCache[key] = google
+                googlePass = .done
             }
         }
     }

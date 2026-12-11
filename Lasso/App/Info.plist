@@ -38,8 +38,10 @@
 	<key>SUPublicEDKey</key>
 	<string>CrBvURp1rhkcIr5XW5gZuEMvM3ct/bwH/y1DA7p65o0=</string>
 	<key>SUEnableAutomaticChecks</key>
-	<true/>
+	<false/>
 	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>LassoCustomBuild</key>
 	<true/>
 	<key>SUScheduledCheckInterval</key>
 	<integer>21600</integer>

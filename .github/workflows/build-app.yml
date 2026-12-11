@@ -1,0 +1,72 @@
+# Builds the custom Lasso (with Google Translate) on GitHub's Mac runners, runs the tests, and attaches
+# a ready-to-install Lasso.app as a downloadable artifact. No Mac or Xcode needed on your side: run it
+# from the Actions tab ("Build Lasso app" → Run workflow), or push to the google-translate branch.
+name: Build Lasso app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [google-translate]
+    paths-ignore: ["stats/**", "**.md", "screenshots/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest Xcode
+        run: |
+          set -euo pipefail
+          xcode=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Download the Metal toolchain
+        run: xcodebuild -downloadComponent MetalToolchain
+
+      - name: Generate the Xcode project
+        run: |
+          xcodegen generate
+          Tools/pin-packages.sh
+
+      - name: Test
+        run: |
+          set -o pipefail
+          xcodebuild -scheme Lasso -configuration Debug -destination 'platform=macOS' \
+            -derivedDataPath .dd -skipMacroValidation test 2>&1 | tee test.log | grep -E "^(✔|✘|◇ Test run|\*\*)|error:" || true
+          grep -q "TEST SUCCEEDED" test.log
+
+      - name: Build the app (Release)
+        run: |
+          set -o pipefail
+          xcodebuild -scheme Lasso -configuration Release -derivedDataPath .build -skipMacroValidation build 2>&1 \
+            | tee build.log | grep -E "error:|\*\*" || true
+          grep -q "BUILD SUCCEEDED" build.log
+          ditto -c -k --keepParent .build/Build/Products/Release/Lasso.app Lasso-google-translate.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lasso-google-translate
+          path: Lasso-google-translate.zip
+          retention-days: 30
+
+      - name: Upload the logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            test.log
+            build.log

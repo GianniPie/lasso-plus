@@ -75,6 +75,9 @@ struct SettingsView: View {
         var pretranslate = true
         var voiceCleanup = true
         var betterTranslation = LLMTranslation.Mode.ask.rawValue
+        var translationEngine = TranslationEngine.apple.rawValue
+        var applePreview = false
+        var googleTranslateKey = ""
         var launchAtLogin = false
         var autoUpdateChecks = true
         var autoUpdateInstall = true
@@ -152,6 +155,7 @@ struct SettingsView: View {
     /// The saved keys couldn't be read when Settings opened, so its key fields start empty: an empty one
     /// the user didn't touch is unknown, never a key to remove.
     @State private var keysUnreadAtLoad = false
+    @State private var googleTest: GoogleKeyTest = .idle
     /// A model on another connection was chosen while its key couldn't be read: not switched yet.
     @State private var switchWaitsForKeys = false
     @State private var showMigrationNotice = false
@@ -398,7 +402,7 @@ struct SettingsView: View {
             SettingsCard(title: "") {
                 SettingsLinkRow(route: .shortcuts)
                 SettingsLinkRow(route: .translation,
-                                value: LLMTranslation.Mode(rawValue: draft.betterTranslation)?.label)
+                                value: TranslationEngine(rawValue: draft.translationEngine)?.label)
                 SettingsLinkRow(route: .dictation, value: draft.voiceCleanup ? "Clean up" : "As spoken")
             }
             SettingsCard(title: "") {
@@ -443,17 +447,85 @@ struct SettingsView: View {
     }
 
     private var translationPage: some View {
-        Form {
+        let engine = TranslationEngine(rawValue: draft.translationEngine) ?? .apple
+        return Form {
             Section {
-                Toggle("Pre-translate selections", isOn: $draft.pretranslate)
-                caption("Makes Translate instant.")
-                Picker("Better translation", selection: $draft.betterTranslation) {
-                    ForEach(LLMTranslation.Mode.allCases) { Text($0.label).tag($0.rawValue) }
+                Picker("Translate with", selection: $draft.translationEngine) {
+                    ForEach(TranslationEngine.allCases) { Text($0.label).tag($0.rawValue) }
                 }
-                caption(betterTranslationCaption)
+                caption(translationEngineCaption(engine))
+                if engine == .google {
+                    SettingsKeyField(text: $draft.googleTranslateKey, placeholder: "Google Cloud API key",
+                                     onClear: { draft.googleTranslateKey = "" })
+                    HStack {
+                        caption("Stored in your Mac's Keychain. Turn on the Cloud Translation API in your Google Cloud project, and restrict the key to it.")
+                        Spacer()
+                        Button(googleTest == .testing ? "Testing…" : "Test") { testGoogleKey() }
+                            .disabled(draft.googleTranslateKey.isEmpty || googleTest == .testing)
+                    }
+                    if case .done(let ok, let text) = googleTest {
+                        Text(text).font(.caption).foregroundStyle(ok ? .green : .orange)
+                    }
+                }
+                if engine != .apple {
+                    Toggle("Show Apple's translation first", isOn: $draft.applePreview)
+                    caption("Paints the on-device translation at once, then replaces it with \(engine == .google ? "Google's" : "the model's"). Only for languages already downloaded on this Mac, so it never asks to download one.")
+                }
+            }
+            Section {
+                if engine == .apple || draft.applePreview {
+                    Toggle("Pre-translate selections", isOn: $draft.pretranslate)
+                    caption("Makes Translate instant.")
+                }
+                if engine != .model {
+                    Picker("Better translation", selection: $draft.betterTranslation) {
+                        ForEach(LLMTranslation.Mode.allCases) { Text($0.label).tag($0.rawValue) }
+                    }
+                    caption(betterTranslationCaption)
+                }
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func translationEngineCaption(_ engine: TranslationEngine) -> String {
+        switch engine {
+        case .apple:
+            return "On your Mac. macOS asks to download each language the first time."
+        case .google:
+            return draft.localOnly
+                ? "Local-only mode is on, so Google can't be used until you turn it off."
+                : "Google's translation engine, with your own Google Cloud key. Fast, and the text leaves your Mac."
+        case .model:
+            let intelligence = IntelligenceCoordinator.shared
+            let model = SettingsView.shortModelName(intelligence.textEngineLabel)
+            return LLMTranslation.engineLeavesMac(intelligence)
+                ? "Uses \(model); leaves your Mac. Slower than a translation engine."
+                : "Uses \(model). Slower than a translation engine."
+        }
+    }
+
+    private enum GoogleKeyTest: Equatable {
+        case idle, testing
+        case done(ok: Bool, text: String)
+    }
+
+    /// Translate one word with the key as typed (saved or not), and say what came back.
+    private func testGoogleKey() {
+        let apiKey = draft.googleTranslateKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else { return }
+        googleTest = .testing
+        Task {
+            let request = GoogleTranslate.request(texts: ["Hello, world"], target: "it", source: "en", apiKey: apiKey)
+            do {
+                let (data, response) = try await GoogleTranslator.live.send(request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let texts = try GoogleTranslate.parse(data, status: status, expected: 1)
+                googleTest = .done(ok: true, text: "Works: “Hello, world” → “\(texts.first ?? "")”")
+            } catch {
+                googleTest = .done(ok: false, text: error.localizedDescription)
+            }
+        }
     }
 
     /// Every hotkey in one place: Lasso's own, then one per toolbar action.
@@ -2686,6 +2758,9 @@ struct SettingsView: View {
         d.pretranslate = UserDefaults.standard.object(forKey: "translation.pretranslate") as? Bool ?? true
         d.voiceCleanup = DictationCleaner.isEnabled
         d.betterTranslation = LLMTranslation.Mode.current.rawValue
+        d.translationEngine = TranslationEngine.current.rawValue
+        d.applePreview = AppleQuickPreview.isOn
+        d.googleTranslateKey = Keychain.get(GoogleTranslate.keychainAccount) ?? ""
         d.launchAtLogin = LoginItem.isEnabled
         d.autoUpdateChecks = AppUpdater.shared.automaticallyChecks
         d.autoUpdateInstall = AppUpdater.shared.automaticallyInstalls
@@ -2788,6 +2863,7 @@ struct SettingsView: View {
         }
         fill(\.anthropicKey, "anthropic.apiKey")
         fill(\.visionAnthropicKey, "vision.anthropic.apiKey")
+        fill(\.googleTranslateKey, GoogleTranslate.keychainAccount)
         if draft.hermesKey.isEmpty, saved.hermesKey.isEmpty {
             draft.hermesKey = HermesAgent.apiKey
             saved.hermesKey = draft.hermesKey
@@ -2951,6 +3027,10 @@ struct SettingsView: View {
         UserDefaults.standard.set(draft.pretranslate, forKey: "translation.pretranslate")
         UserDefaults.standard.set(draft.voiceCleanup, forKey: DictationCleaner.settingKey)
         UserDefaults.standard.set(draft.betterTranslation, forKey: LLMTranslation.Mode.key)
+        UserDefaults.standard.set(draft.translationEngine, forKey: TranslationEngine.key)
+        UserDefaults.standard.set(draft.applePreview, forKey: AppleQuickPreview.key)
+        key(draft.googleTranslateKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            saved.googleTranslateKey.trimmingCharacters(in: .whitespacesAndNewlines), GoogleTranslate.keychainAccount)
         UserDefaults.standard.set(draft.actionBarStyle, forKey: Self.actionBarStyleKey)
         UserDefaults.standard.set(draft.hideUnavailable, forKey: Self.hideUnavailableKey)
         UserDefaults.standard.set(draft.colorfulActions, forKey: Self.colorfulKey)
