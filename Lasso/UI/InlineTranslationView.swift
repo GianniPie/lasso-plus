@@ -264,11 +264,19 @@ struct InlineTranslationView: View {
                     ForEach(blocks) { block in
                         if sideBySide {
                             HStack(alignment: .top, spacing: 16) {
-                                Text(block.text)
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                readingParagraph(block)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                VStack(alignment: .leading, spacing: fontSize * 0.25) {
+                                    Text(block.text)
+                                        .foregroundStyle(.secondary)
+                                    pronunciation(of: block.text, language: block.language, size: fontSize)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                VStack(alignment: .leading, spacing: fontSize * 0.25) {
+                                    readingParagraph(block)
+                                    if needsTranslation(block), let text = displayText(block) {
+                                        pronunciation(of: text, language: target, size: fontSize)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         } else {
                             readingParagraph(block)
@@ -321,6 +329,18 @@ struct InlineTranslationView: View {
                 .animation(.easeInOut(duration: 0.25), value: text)
         } else {
             Text(block.text).foregroundStyle(.tertiary)
+        }
+    }
+
+    /// How a non-Latin text is pronounced (pinyin, romaji, …), small and dimmed under it in the
+    /// side-by-side view. Nothing for text already in Latin letters.
+    @ViewBuilder
+    private func pronunciation(of text: String, language: Locale.Language?, size: CGFloat) -> some View {
+        if let latin = Romanization.latin(text, language: language) {
+            Text(latin)
+                .font(.system(size: size * 0.8))
+                .italic()
+                .foregroundStyle(.tertiary)
         }
     }
 

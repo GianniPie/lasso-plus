@@ -156,3 +156,28 @@ struct TranslationEngineTests {
         #expect(TranslationEngine.current == .google)
     }
 }
+
+/// The pronunciation line in the side-by-side view.
+struct RomanizationTests {
+    @Test func chineseBecomesPinyinWithTones() {
+        let pinyin = Romanization.latin("你好", language: Locale.Language(identifier: "zh-Hans"))
+        #expect(pinyin == "nǐ hǎo")
+    }
+
+    @Test func japaneseBecomesRomaji() throws {
+        let romaji = try #require(Romanization.latin("ありがとう", language: Locale.Language(identifier: "ja")))
+        #expect(romaji.lowercased().contains("arigatou") || romaji.lowercased().contains("arigatō"))
+    }
+
+    @Test func otherScriptsAreTransliterated() {
+        #expect(Romanization.latin("привет", language: nil) == "privet")
+        #expect(Romanization.latin("안녕", language: nil) != nil)
+        #expect(Romanization.latin("สวัสดี", language: nil) != nil)
+    }
+
+    @Test func latinTextGetsNone() {
+        #expect(Romanization.latin("Hello, world! 123", language: nil) == nil)
+        #expect(Romanization.latin("Xin chào Việt Nam", language: nil) == nil)
+        #expect(Romanization.latin("—, 1.5 %", language: nil) == nil)
+    }
+}
